@@ -1127,6 +1127,7 @@ public class SessionActivity extends AppCompatActivity
 		progressDialog.setCancelable(false);
 		progressDialog.show();
 
+		LibFreeRDP.beginConnection(session.getInstance());
 		connectThread = new ConnectThread(getApplicationContext(), session);
 		connectThread.start();
 	}

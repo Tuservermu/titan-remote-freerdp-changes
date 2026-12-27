@@ -1,6 +1,6 @@
 # FreeRDP for Android: files changed for Titan Remote Access Desktop
 
-Titan Remote Access Desktop 0.1.0 contains the Android session screen of
+Titan Remote Access Desktop 1.0.0 contains the Android session screen of
 [FreeRDP](https://github.com/FreeRDP/FreeRDP). Its files are covered by the Mozilla Public License 2.0.
 This repository holds the source code of the ones that were changed for Titan.
 

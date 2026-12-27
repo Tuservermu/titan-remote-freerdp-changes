@@ -13,6 +13,8 @@ package com.freerdp.freerdpcore.services;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.collection.LongSparseArray;
@@ -43,6 +45,11 @@ public class LibFreeRDP
 	private static final LongSparseArray<Boolean> mInstanceState = new LongSparseArray<>();
 	private static final LongSparseArray<Boolean> mInstanceInputEnabled = new LongSparseArray<>();
 	private static final LongSparseArray<String> mInstanceError = new LongSparseArray<>();
+	// Instances whose connection thread is running, from "Connecting" to its last callback. The
+	// thread uses the native instance all this time, so the instance must not be freed.
+	private static final LongSparseArray<Boolean> mInstanceBusy = new LongSparseArray<>();
+	// Busy instances that nobody needs any more; they are freed when their thread ends.
+	private static final LongSparseArray<Boolean> mInstanceToFree = new LongSparseArray<>();
 
 	public static final long VERIFY_CERT_FLAG_NONE = 0x00;
 	public static final long VERIFY_CERT_FLAG_LEGACY = 0x02;
@@ -229,11 +236,20 @@ public class LibFreeRDP
 		synchronized (mInstanceState)
 		{
 			setInputEnabledLocked(inst, false);
+			if (mInstanceBusy.get(inst, false) && !mInstanceState.get(inst, false))
+			{
+				// Still connecting. Waiting here could block the screen, and the thread may itself
+				// wait for an answer from the screen, so the end of the thread frees the instance.
+				mInstanceToFree.put(inst, true);
+				freerdp_disconnect(inst);
+				return;
+			}
 			if (mInstanceState.get(inst, false))
 			{
 				freerdp_disconnect(inst);
 			}
-			while (mInstanceState.get(inst, false))
+			// Also wait for the last callback: a new instance may get the same address.
+			while (mInstanceState.get(inst, false) || mInstanceBusy.get(inst, false))
 			{
 				try
 				{
@@ -251,10 +267,49 @@ public class LibFreeRDP
 		freerdp_free(inst);
 	}
 
-	public static boolean connect(long inst)
+	/** Call before the thread that connects is started. */
+	public static void beginConnection(long inst)
 	{
 		synchronized (mInstanceState)
 		{
+			mInstanceBusy.put(inst, true);
+		}
+	}
+
+	/** Is the instance connecting, connected or closing? */
+	public static boolean isInstanceBusy(long inst)
+	{
+		synchronized (mInstanceState)
+		{
+			return mInstanceBusy.get(inst, false) || mInstanceState.get(inst, false);
+		}
+	}
+
+	// The connection thread does not use the instance after its last callback.
+	private static void endConnection(final long inst)
+	{
+		final boolean free;
+		synchronized (mInstanceState)
+		{
+			mInstanceBusy.remove(inst);
+			free = mInstanceToFree.get(inst, false);
+			mInstanceToFree.remove(inst);
+			mInstanceState.notifyAll();
+		}
+		if (free)
+		{
+			clearInstanceError(inst);
+			new Handler(Looper.getMainLooper()).post(() -> freerdp_free(inst));
+		}
+	}
+
+	public static boolean connect(long inst)
+	{
+		final boolean unwanted;
+		synchronized (mInstanceState)
+		{
+			mInstanceBusy.put(inst, true);
+			unwanted = mInstanceToFree.get(inst, false);
 			if (mInstanceState.get(inst, false))
 			{
 				throw new RuntimeException("instance already connected");
@@ -268,7 +323,12 @@ public class LibFreeRDP
 			OnConnectionFailure(inst);
 			return false;
 		}
-		return freerdp_connect(inst);
+		if (unwanted || !freerdp_connect(inst))
+		{
+			OnConnectionFailure(inst);
+			return false;
+		}
+		return true;
 	}
 
 	public static boolean disconnect(long inst)
@@ -289,7 +349,7 @@ public class LibFreeRDP
 		synchronized (mInstanceState)
 		{
 			setInputEnabledLocked(inst, false);
-			if (mInstanceState.get(inst, false))
+			if (mInstanceBusy.get(inst, false) || mInstanceState.get(inst, false))
 			{
 				return freerdp_disconnect(inst);
 			}
@@ -746,6 +806,11 @@ public class LibFreeRDP
 		clearInstanceError(inst);
 		synchronized (mInstanceState)
 		{
+			if (mInstanceToFree.get(inst, false))
+			{
+				freerdp_disconnect(inst);
+				return;
+			}
 			// Publish connected state before app callbacks (service/state observers
 			// rely on this to make foreground-service decisions).
 			mInstanceState.put(inst, true);
@@ -769,6 +834,7 @@ public class LibFreeRDP
 		}
 		if (listener != null)
 			listener.OnConnectionFailure(inst);
+		endConnection(inst);
 	}
 
 	private static void OnPreConnect(long inst)
@@ -800,6 +866,7 @@ public class LibFreeRDP
 		}
 		if (listener != null)
 			listener.OnDisconnected(inst);
+		endConnection(inst);
 	}
 
 	private static void OnSettingsChanged(long inst, int width, int height, int bpp)
